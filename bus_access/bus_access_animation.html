@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>C64 Memory Access</title>
+<style>
+body { font-family: monospace; background: #fff; color: #333; margin: 20px; }
+h2 { color: #1a5276; }
+svg { display: block; margin: 20px auto; background: #fff; }
+.chip-box { fill: #f0f4f8; stroke: #99aabb; stroke-width: 1.5; transition: all 0.2s; }
+.chip-box.highlight { fill: #fff8e1; stroke: #e6a800; stroke-width: 2.5; }
+.chip-label { fill: #333; font-size: 13px; text-anchor: middle; pointer-events: none; }
+.chip-status { fill: #1565c0; font-size: 9px; text-anchor: middle; pointer-events: none; }
+.wf-label { fill: #666; font-size: 11px; }
+.wf-wave { stroke: #2e7d32; stroke-width: 1.5; fill: none; }
+.wf-seg { fill: transparent; cursor: pointer; }
+.wf-seg.active { fill: rgba(0,100,200,0.08); }
+.wf-div { stroke: #ddd; stroke-width: 0.5; }
+.flow-arrow { stroke: #4a90d9; stroke-width: 1.5; fill: none; }
+.flow-arrow.active { stroke: #e6a800; stroke-width: 2; }
+.flow-label { fill: #1565c0; font-size: 10px; text-anchor: middle; }
+.flow-label.active { fill: #1565c0; }
+#phase-timeline { display: flex; gap: 2px; margin: 20px auto; width: 800px; justify-content: center; }
+.phase-block {
+    flex: 1; background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px;
+    padding: 8px 6px; cursor: pointer; text-align: center; transition: all 0.2s; min-width: 0;
+}
+.phase-block:hover { border-color: #99aabb; }
+.phase-block.active { background: #e3f2fd; border-color: #e6a800; }
+.phase-title { font-size: 11px; color: #1a5276; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+
+<div align="center" width="800">
+We assume Phi=AEC here (no DMA, no badline, no RAM refresh).
+Graph depicts state at end of time interval.
+PLA/Color RAM omitted. More details on <a href="https://www.c64-wiki.com/wiki/Hardware_internals_of_the_C64">c64-wiki.com</a>.
+<a href="https://github.com/c1570/c64-wiki/tree/main/bus_access">Source</a>.
+</div>
+<svg id="waveform" width="800" height="70"></svg>
+<div id="phase-timeline"></div>
+<svg id="schematic" width="800" height="450"></svg>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+
+function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+    if (parent) parent.appendChild(e);
+    return e;
+}
+
+function text(parent, x, y, str, cls) {
+    const t = el("text", { x, y, class: cls || "" }, parent);
+    t.textContent = str;
+    return t;
+}
+
+const phases = [
+    {
+        title: "VIC Row Addr",
+        highlightChips: ["VIC-II", "U26", "RAM", "U14", "ROM"],
+        statusTexts: { "ROM": "start read", "RAM": "row latched", "U14": "select VIC-II", "U26": "VIC-II A0-A7" },
+        arrows: [
+            { from: "VIC-II", to: "RAM", label: "A0-A5" },
+            { from: "VIC-II", to: "U26", label: "A0-A5" },
+            { from: "VIC-II", to: "U14", label: "A6/A7" },
+            { from: "U14", to: "RAM", label: "A6/A7" },
+            { from: "U14", to: "U26", label: "A6/A7" },
+            { from: "U26", to: "ROM", label: "A0-A7" },
+            { from: "VIC-II", to: "ROM", label: "A8-A11" },
+        ],
+    },
+    {
+        title: "VIC Col Addr",
+        highlightChips: ["VIC-II", "RAM", "U14", "ROM", "U26", "CIA2"],
+        statusTexts: { "ROM": "cont read", "RAM": "addr latched", "U14": "select CIA2", "U26": "VIC-II A0-A7" },
+        arrows: [
+            { from: "VIC-II", to: "RAM", label: "A8-A13" },
+            { from: "U14", to: "RAM", label: "VA14/15" },
+            { from: "U26", to: "ROM", label: "A0-A7" },
+            { from: "VIC-II", to: "ROM", label: "A8-A11" },
+            { from: "CIA2", to: "U14", label: "VA14/15" },
+        ],
+    },
+    {
+        title: "VIC Data",
+        highlightChips: ["VIC-II", "RAM", "ROM"],
+        statusTexts: { "RAM": "data available", "ROM": "data available" },
+        arrows: [
+            { from: "RAM", to: "VIC-II", label: "D0-D7" },
+            { from: "ROM", to: "VIC-II", label: "Char ROM D0-D7" },
+        ],
+    },
+    {
+        title: "CPU Row Addr",
+        highlightChips: ["CPU", "U13/25", "RAM", "ROM"],
+        statusTexts: { "ROM": "start read", "RAM": "row latched" },
+        arrows: [
+            { from: "CPU", to: "U13/25", label: "A0-A15" },
+            { from: "U13/25", to: "RAM", label: "A0-A7" },
+            { from: "CPU", to: "ROM", label: "A0-A15" },
+        ],
+    },
+    {
+        title: "CPU Col Addr",
+        highlightChips: ["CPU", "U13/25", "RAM", "ROM"],
+        statusTexts: { "ROM": "cont read", "RAM": "addr latched" },
+        arrows: [
+            { from: "CPU", to: "U13/25", label: "A0-A15" },
+            { from: "U13/25", to: "RAM", label: "A8-A15" },
+            { from: "CPU", to: "ROM", label: "A0-A15" },
+        ],
+    },
+    {
+        title: "CPU Data",
+        highlightChips: ["CPU", "RAM", "ROM"],
+        statusTexts: { "RAM": "data available", "ROM": "data available" },
+        arrows: [
+            { from: "ROM", to: "CPU", label: "data read" },
+            { from: "RAM", to: "CPU", label: "data read/write" },
+        ],
+    },
+];
+
+// --- Waveform ---
+const wfSvg = document.getElementById("waveform");
+const wfLabelW = 40, wfColW = (800 - wfLabelW) / 6, wfSigH = 16, wfY0 = 8;
+const wfSignals = [
+    { name: "Phi", pts: [[0,0],[3,0],[3,1],[6,1]] },
+    { name: "RAS", pts: [[0,1],[0.1,1],[0.1,0],[3,0],[3,1],[3.1,1],[3.1,0],[6,0]] },
+    { name: "CAS", pts: [[0,1],[1,1],[1,0],[3,0],[3,1],[4,1],[4,0],[6,0]] },
+];
+
+for (let i = 0; i <= 6; i++) {
+    el("line", { x1: wfLabelW + i * wfColW, y1: 0, x2: wfLabelW + i * wfColW, y2: 70, class: "wf-div" }, wfSvg);
+}
+
+wfSignals.forEach((s, si) => {
+    const y = wfY0 + si * wfSigH;
+    el("line", { x1: wfLabelW, y1: y + wfSigH * 0.8, x2: 800, y2: y + wfSigH * 0.8, stroke: "#ddd", "stroke-width": "0.5" }, wfSvg);
+    text(wfSvg, 2, y + wfSigH * 0.5 + 3, s.name, "wf-label");
+    let d = "";
+    s.pts.forEach(([phase, val], i) => {
+        const px = wfLabelW + (phase / 6) * (800 - wfLabelW);
+        const py = val ? y + 2 : y + wfSigH * 0.8;
+        d += i === 0 ? `M${px},${py}` : ` V${py} H${px}`;
+    });
+    el("path", { d, class: "wf-wave" }, wfSvg);
+});
+
+const wfSegs = [];
+phases.forEach((_, pi) => {
+    const seg = el("rect", { x: wfLabelW + pi * wfColW, y: 0, width: wfColW, height: 70, class: "wf-seg" }, wfSvg);
+    seg.addEventListener("click", () => selectPhase(pi));
+    wfSegs.push(seg);
+});
+
+// --- Phase buttons ---
+const timeline = document.getElementById("phase-timeline");
+phases.forEach((phase, idx) => {
+    const block = document.createElement("div");
+    block.className = "phase-block";
+    block.innerHTML = `<div class="phase-title">${phase.title}</div>`;
+    block.addEventListener("click", () => { stopAuto(); selectPhase(idx); });
+    timeline.appendChild(block);
+});
+
+// --- Schematic ---
+const schSvg = document.getElementById("schematic");
+
+const chipDefs = {
+    "CPU":    { x: 50,  y: 220, w: 80, h: 50 },
+    "ROM":    { x: 350, y: 340, w: 80, h: 50 },
+    "RAM":    { x: 350, y: 40,  w: 80, h: 50 },
+    "U14":    { x: 500, y: 40,  w: 80, h: 50 },
+    "U26":    { x: 400, y: 225, w: 80, h: 50 },
+    "VIC-II": { x: 650, y: 200, w: 80, h: 50 },
+    "CIA2":   { x: 650, y: 40,  w: 80, h: 50 },
+    "U13/25": { x: 200, y: 40,  w: 80, h: 50 },
+};
+
+const chips = [];
+Object.entries(chipDefs).forEach(([name, c]) => {
+    const chip = { name, ...c };
+    el("rect", { x: c.x, y: c.y, width: c.w, height: c.h, class: "chip-box", rx: 4, "data-chip": name }, schSvg);
+    text(schSvg, c.x + c.w / 2, c.y + c.h / 2 + 5, name, "chip-label");
+    chip._statusText = text(schSvg, c.x + c.w / 2, c.y + c.h - 5, "", "chip-status");
+    chips.push(chip);
+});
+
+function chipEdge(name, targetName) {
+    const c = chipDefs[name], t = chipDefs[targetName];
+    const cx = c.x + c.w / 2, cy = c.y + c.h / 2;
+    const dx = t.x + t.w / 2 - cx, dy = t.y + t.h / 2 - cy;
+    if (Math.abs(dx) * c.h > Math.abs(dy) * c.w) {
+        return { x: dx > 0 ? c.x + c.w : c.x, y: cy + dy * (c.w / 2) / Math.abs(dx) };
+    }
+    return { x: cx + dx * (c.h / 2) / Math.abs(dy), y: dy > 0 ? c.y + c.h : c.y };
+}
+
+el("defs", {}, schSvg);
+const defs = schSvg.querySelector("defs");
+const m1 = el("marker", { id: "ah", markerWidth: 8, markerHeight: 6, refX: 8, refY: 3, orient: "auto" }, defs);
+el("polygon", { points: "0 0, 8 3, 0 6", fill: "#4a90d9" }, m1);
+const m2 = el("marker", { id: "ah-hi", markerWidth: 8, markerHeight: 6, refX: 8, refY: 3, orient: "auto" }, defs);
+el("polygon", { points: "0 0, 8 3, 0 6", fill: "#e6a800" }, m2);
+
+const arrowGroups = phases.map(phase => {
+    const g = el("g", { style: "display:none" }, schSvg);
+    const items = (phase.arrows || []).map(a => {
+        const from = chipEdge(a.from, a.to), to = chipEdge(a.to, a.from);
+        const mx = (from.x + to.x) / 2, my = (from.y + to.y) / 2;
+        const dx = to.x - from.x, dy = to.y - from.y;
+        const offX = Math.abs(dy) > Math.abs(dx) ? -12 : 0;
+        const offY = Math.abs(dx) >= Math.abs(dy) ? -12 : 0;
+        const path = el("path", { d: `M${from.x},${from.y} L${to.x},${to.y}`, class: "flow-arrow", "marker-end": "url(#ah)" }, g);
+        const label = text(g, mx + offX, my + offY, a.label, "flow-label");
+        return { path, label };
+    });
+    return { group: g, items };
+});
+
+// --- Interaction ---
+let activePhase = null, autoTimer = null;
+
+function clearHighlights() {
+    document.querySelectorAll(".chip-box").forEach(e => e.classList.remove("highlight"));
+    document.querySelectorAll(".phase-block").forEach(e => e.classList.remove("active"));
+    wfSegs.forEach(e => e.classList.remove("active"));
+    chips.forEach(c => { c._statusText.textContent = ""; });
+    arrowGroups.forEach(ag => {
+        ag.group.style.display = "none";
+        ag.items.forEach(it => { it.path.classList.remove("active"); it.path.setAttribute("marker-end", "url(#ah)"); it.label.classList.remove("active"); });
+    });
+    activePhase = null;
+}
+
+function selectPhase(idx, fromAuto) {
+    if (!fromAuto) stopAuto();
+    if (activePhase === idx) { clearHighlights(); return; }
+    clearHighlights();
+    activePhase = idx;
+    const phase = phases[idx];
+    timeline.children[idx].classList.add("active");
+    wfSegs[idx].classList.add("active");
+    phase.highlightChips.forEach(name => {
+        const box = document.querySelector(`.chip-box[data-chip="${name}"]`);
+        if (box) box.classList.add("highlight");
+    });
+    if (phase.statusTexts) chips.forEach(c => { if (phase.statusTexts[c.name]) c._statusText.textContent = phase.statusTexts[c.name]; });
+    const ag = arrowGroups[idx];
+    ag.group.style.display = "";
+    ag.items.forEach(it => { it.path.classList.add("active"); it.path.setAttribute("marker-end", "url(#ah-hi)"); it.label.classList.add("active"); });
+}
+
+function startAuto() {
+    stopAuto();
+    autoTimer = setInterval(() => selectPhase(activePhase === null ? 0 : (activePhase + 1) % phases.length, true), 2000);
+}
+
+function stopAuto() {
+    if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+}
+
+selectPhase(0, true);
+startAuto();
+</script>
+</body>
+</html>
